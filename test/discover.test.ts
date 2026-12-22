@@ -213,6 +213,55 @@ test("buildModel carries thinkingLevelMap: defaults < static < overrides, absent
 	assert.deepEqual(viaOverride.thinkingLevelMap, overrideMap);
 });
 
+test("buildModel derives thinkingLevelMap from live reasoning efforts", () => {
+	const fallback = { off: "none", minimal: "none", low: "low", medium: null, high: "high", xhigh: null, max: null };
+	const staticMap = { off: null, low: "static", high: "static" };
+	const entry = { defaults: { thinkingLevelMap: fallback } };
+
+	const modelA = buildModel(
+		"model-a",
+		{ capabilities: { reasoning_efforts: ["none", "minimal", "low", "high", "max"] } },
+		entry,
+		{ thinkingLevelMap: staticMap },
+	);
+	assert.deepEqual(modelA.thinkingLevelMap, {
+		off: "none", minimal: "minimal", low: "low", medium: null, high: "high", xhigh: null, max: "max",
+	});
+
+	// Servers may advertise none/minimal as off aliases even when the
+	// template's own effort map only contains low/medium/high/xhigh.
+	const modelB = buildModel(
+		"model-b",
+		{ capabilities: { reasoning_efforts: ["none", "minimal", "low", "medium", "high", "xhigh"] } },
+		entry,
+		undefined,
+	);
+	assert.deepEqual(modelB.thinkingLevelMap, {
+		off: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null,
+	});
+
+	// Alternative gateway metadata uses the same derivation.
+	const otherShape = buildModel("other-shape", { reasoning: { efforts: ["low", "medium", "high", "xhigh"] } }, entry, undefined);
+	assert.deepEqual(otherShape.thinkingLevelMap, {
+		off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null,
+	});
+});
+
+test("buildModel preserves fallbacks and explicit overrides for reasoning efforts", () => {
+	const fallback = { off: "none", minimal: "none", low: "low", medium: null, high: "high", xhigh: null, max: null };
+	const overrideMap = { off: null, low: "custom" };
+	const entry = { defaults: { thinkingLevelMap: fallback }, overrides: { m: { thinkingLevelMap: overrideMap } } };
+
+	const noTiers = buildModel("plain", undefined, entry, undefined);
+	assert.deepEqual(noTiers.thinkingLevelMap, fallback);
+
+	const noMatchingTiers = buildModel("other", { capabilities: { reasoning_efforts: ["unknown"] } }, entry, undefined);
+	assert.deepEqual(noMatchingTiers.thinkingLevelMap, fallback);
+
+	const overridden = buildModel("m", { capabilities: { reasoning_efforts: ["low", "high"] } }, entry, undefined);
+	assert.deepEqual(overridden.thinkingLevelMap, overrideMap);
+});
+
 test("buildModel carries samplingParams: defaults < static < overrides, absent when unset", () => {
 	const staticParams = { temperature: 0.7 };
 	const overrideParams = { temperature: 0.2, top_p: 0.9 };

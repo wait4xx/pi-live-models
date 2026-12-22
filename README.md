@@ -211,6 +211,13 @@ Don't want any of this? One field: `"catalog": false` on the provider entry — 
 
 Live values must pass sanity windows before they can win a layer: context integer 1,024–10,000,000 tokens, max output 128–10,000,000. A rejected live value falls through to the next layer instead of propagating. `/live-models-test` annotates the preview with the winning source for each field (`ctx=202800 (catalog)`, `max=… (live)`).
 
+When a live item advertises `capabilities.reasoning_efforts` or
+`reasoning.efforts`, discovery derives a complete
+`thinkingLevelMap` from that list. The live-derived map takes precedence over
+static model maps and remains below `overrides[id]`. Unsupported Pi levels become
+`null`, so Pi hides and clamps them instead of sending an invalid effort to the
+gateway. Servers may expose `none` and `minimal` as off aliases; they are preserved.
+
 **Cost** follows the same ladder, moderated by `costFromLive`:
 
 | Policy | Behavior |
@@ -231,7 +238,7 @@ Live discovery **replaces** the model list pi composed from `models.json`, so th
 
 - `api` — incl. **provider-level** `api` from `models.json` (hoisted per model into both `models.json` and `models-store.json` static entries, model-level wins). Previously a live model without an explicit `entry.api` could silently fall back to pi's default api.
 - `compat` — incl. **provider-level** `compat` from `models.json` (hoisted and merged into both static sources, model-level wins). Previously dropped for rebuilt models — `thinkingFormat: "zai"`/`"qwen"` gateways lost their format hints.
-- `thinkingLevelMap` — previously dropped entirely: xhigh/max became unavailable, `off` broke. Static `models.json` maps (e.g. for reasoning-effort gateways) now survive discovery.
+- `thinkingLevelMap` — previously dropped entirely: xhigh/max became unavailable, `off` broke. Static `models.json` maps (e.g. for reasoning-effort gateways) now survive discovery, and live-advertised effort lists take precedence over them as described above.
 - `samplingParams` — previously dropped.
 
 The provider registration now also forwards entry `apiKey` / `headers` / `authHeader` to pi (same values the discovery request uses), instead of only `baseUrl`/`api`/`name`.
