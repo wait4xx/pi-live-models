@@ -294,6 +294,55 @@ function pickNumberWithSource(
 	return { value: fallback[0], source: fallback[1] };
 }
 
+/** Pi's thinking levels, in wire order. */
+const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * Effort tiers advertised by a live model, if any:
+ *   OpenAI-compatible gateways: capabilities.reasoning_efforts. Some servers
+ *             include `none` and `minimal` as off aliases even when the chat
+ *             template does not list them as literal effort names.
+ *   Other gateways: reasoning.efforts.
+ * Returns undefined when the item declares nothing, preserving the normal
+ * static/default fallback ladder.
+ */
+function liveEfforts(liveItem: Record<string, unknown> | undefined): string[] | undefined {
+	const caps = liveItem?.capabilities as Record<string, unknown> | undefined;
+	const rsn = liveItem?.reasoning as Record<string, unknown> | undefined;
+	for (const c of [caps?.reasoning_efforts, rsn?.efforts]) {
+		if (Array.isArray(c) && c.length > 0 && c.every((x) => typeof x === "string")) {
+			return c as string[];
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Derive pi's thinkingLevelMap from a server-advertised effort list. Each pi
+ * level maps to its own wire name when accepted; unsupported levels become
+ * null so pi hides and clamps them instead of forwarding an invalid effort.
+ * Explicit overrides[id].thinkingLevelMap still wins in buildModel below.
+ */
+function thinkingLevelMapFromLive(liveItem: Record<string, unknown> | undefined): Record<string, string | null> | undefined {
+	const efforts = liveEfforts(liveItem);
+	if (!efforts) return undefined;
+	const accepted = new Set(efforts);
+	const map: Record<string, string | null> = {};
+	let any = false;
+	for (const level of PI_THINKING_LEVELS) {
+		let wire: string | null = null;
+		if (level === "off") {
+			if (accepted.has("none")) wire = "none";
+			else if (accepted.has("off")) wire = "off";
+		} else if (accepted.has(level)) {
+			wire = level;
+		}
+		if (wire) any = true;
+		map[level] = wire;
+	}
+	return any ? map : undefined;
+}
+
 /**
  * Build one ModelDef. Merge ladder (low -> high):
  *   entry.defaults  <  static definition (models.json / models-store.json, by id)
@@ -374,12 +423,12 @@ export function buildModel(
 	if (api) model.api = api;
 
 	// thinkingLevelMap / samplingParams ride the same ladder as compat:
-	// entry.defaults < static definition (models.json / models-store.json, by id)
-	// < entry.overrides[id]. Without this, live-discovered models silently lose
-	// the thinking-level mapping pi needs to translate its thinking levels
-	// into provider effort strings (xhigh/max become unavailable, off breaks).
+	// entry.defaults < static definition < live-advertised efforts < overrides.
+	// Live capabilities are the server's authority; explicit overrides remain
+	// the user-authored escape hatch.
 	const thinkingLevelMap = pick<Record<string, string | null>>(
 		override.thinkingLevelMap,
+		thinkingLevelMapFromLive(liveItem),
 		base?.thinkingLevelMap as Record<string, string | null> | undefined,
 		defaults.thinkingLevelMap,
 	);
