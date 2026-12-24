@@ -252,6 +252,60 @@ export function liveNumber(item: Record<string, unknown> | undefined, keyPaths: 
 const CONTEXT_KEYS = ["context_length", "context_window", "max_context_tokens", "max_model_len", "maximum_context_length"];
 const MAX_TOKENS_KEYS = ["max_completion_tokens", "max_tokens", "top_provider.max_completion_tokens", "top_provider.max_tokens"];
 
+/**
+ * Extract input modalities from a live model item. Recognizes OpenRouter-style
+ * `architecture.input_modalities` / `architecture.modality` ("text+image->text"),
+ * top-level `input_modalities`, and models.dev-style `modalities.input`.
+ *
+ * @param item - Raw `/models` list element.
+ * @returns Supported input modalities restricted to pi's set ("text" / "image"),
+ *   or undefined when the item states none.
+ */
+export function liveInputModalities(item: Record<string, unknown> | undefined): Array<"text" | "image"> | undefined {
+	if (!item) return undefined;
+	const candidates: unknown[] = [];
+	if (isPlainObject(item.architecture)) {
+		candidates.push(item.architecture.input_modalities);
+		if (typeof item.architecture.modality === "string") {
+			const left = item.architecture.modality.split("->")[0] ?? "";
+			candidates.push(left.split("+"));
+		}
+	}
+	candidates.push(item.input_modalities);
+	if (isPlainObject(item.modalities)) candidates.push(item.modalities.input);
+	for (const candidate of candidates) {
+		if (!Array.isArray(candidate)) continue;
+		const out: Array<"text" | "image"> = [];
+		for (const raw of candidate) {
+			if (typeof raw !== "string") continue;
+			const v = raw.trim().toLowerCase();
+			if (v === "text" && !out.includes("text")) out.push("text");
+			if (v === "image" && !out.includes("image")) out.push("image");
+		}
+		if (out.length) return out;
+	}
+	return undefined;
+}
+
+/**
+ * Derive a pi `thinkingLevelMap` from a catalog's advertised provider effort
+ * values (e.g. ["low", "high", "max"]). Used only when no explicit map is
+ * configured: levels the catalog does not list become `null` (pi hides them
+ * instead of clamping to a neighbor), and `off` is `"none"` only when the
+ * catalog advertises it.
+ *
+ * @param levels - Provider effort strings from the catalog (lower-cased).
+ * @returns Complete seven-level pi map.
+ */
+export function thinkingLevelMapFromEffortLevels(levels: readonly string[]): Record<string, string | null> {
+	const set = new Set(levels.map((v) => v.trim().toLowerCase()));
+	const map: Record<string, string | null> = { off: set.has("none") ? "none" : set.has("off") ? "off" : null };
+	for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+		map[level] = set.has(level) ? level : null;
+	}
+	return map;
+}
+
 /** Fill missing/invalid cost keys with 0 for live-derived costs. Explicit config costs (override/static/defaults) pass through unchanged, preserving v0.1.0 semantics. */
 function normalizeCost(cost: Record<string, number>): Record<string, number> {
 	const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
@@ -355,11 +409,20 @@ export function buildModel(
 		[32_768, "fallback"],
 	);
 
+	const liveInput = liveInputModalities(liveItem);
+	const reasoning = pick<boolean>(
+		override.reasoning,
+		catalogEntry?.reasoning,
+		base?.reasoning as boolean | undefined,
+		defaults.reasoning,
+		true,
+	) as boolean;
+
 	const model: ModelDef = {
 		id,
 		name: pick<string>(override.name, base?.name as string | undefined, liveItem?.name as string | undefined, liveItem?.display_name as string | undefined, id) as string,
-		reasoning: pick<boolean>(override.reasoning, base?.reasoning as boolean | undefined, defaults.reasoning, true) as boolean,
-		input: pick<string[]>(override.input, base?.input as string[] | undefined, defaults.input, ["text"]) as string[],
+		reasoning,
+		input: pick<Array<"text" | "image">>(override.input, catalogEntry?.input, liveInput, base?.input as string[] | undefined, defaults.input, ["text"]) as string[],
 		contextWindow: ctx.value,
 		ctxSource: ctx.source,
 		maxTokens: max.value,
@@ -367,8 +430,19 @@ export function buildModel(
 		cost,
 	};
 
-	const compat = pick<Record<string, unknown>>(override.compat, base?.compat as Record<string, unknown> | undefined, entry.compat);
-	if (compat) model.compat = compat;
+	// Merge compat key-by-key just like pi's getCompat(model.compat) does — an
+	// override setting only supportsReasoningEffort must not wipe entry-level
+	// maxTokensField. Priority: entry.compat < base.compat < override.compat.
+	const compatLayers = [entry.compat, base?.compat, override.compat].filter((c): c is Record<string, unknown> => isPlainObject(c));
+	if (compatLayers.length > 0) {
+		const merged: Record<string, unknown> = {};
+		for (const layer of compatLayers) {
+			for (const [key, value] of Object.entries(layer)) {
+				merged[key] = isPlainObject(merged[key]) && isPlainObject(value) ? { ...merged[key], ...value } : value;
+			}
+		}
+		model.compat = merged;
+	}
 
 	const api = pick<string>(override.api, base?.api as string | undefined, entry.api);
 	if (api) model.api = api;
@@ -382,6 +456,9 @@ export function buildModel(
 		override.thinkingLevelMap,
 		base?.thinkingLevelMap as Record<string, string | null> | undefined,
 		defaults.thinkingLevelMap,
+		// Catalog fallback: only when no explicit map exists AND the catalog
+		// advertises effort values (and the model isn't marked non-reasoning).
+		reasoning && catalogEntry?.effortLevels ? thinkingLevelMapFromEffortLevels(catalogEntry.effortLevels) : undefined,
 	);
 	if (thinkingLevelMap) model.thinkingLevelMap = thinkingLevelMap;
 

@@ -667,6 +667,8 @@ export interface ProbePatch {
 	compat?: Record<string, unknown>;
 	/** Only ever true: an observed reasoning model. Never writes false. */
 	reasoning?: boolean;
+	/** Target layer: per-model `overrides` (default) or provider-wide `defaults`. */
+	scope?: "overrides" | "defaults";
 }
 
 /**
@@ -674,8 +676,20 @@ export interface ProbePatch {
  * live-models.json), preserving every other field and the original key
  * order. thinkingLevelMap replaces wholesale (the suggestion is complete);
  * compat merges per key (suggested keys win); reasoning is set only when
- * the patch says true. Mutates `raw` in place; the caller persists it.
- * Never throws.
+ * the patch says true and scope is "overrides". Mutates `raw` in place;
+ * the caller persists it. Never throws.
+ *
+ * @param raw - Parsed live-models.json root object.
+ * @param providerId - Provider key to patch.
+ * @param modelId - Model id (used only when scope is "overrides").
+ * @param patch - Probe-derived fields and target layer.
+ * @returns `{ ok, fields, error? }` where fields lists the written keys.
+ *
+ * @example
+ * ```ts
+ * applyProbeToRawConfig(raw, "CPA", "glm-5.3", { thinkingLevelMap: { off: "none" } });
+ * applyProbeToRawConfig(raw, "CPA", "", { compat: { supportsReasoningEffort: true }, scope: "defaults" });
+ * ```
  */
 export function applyProbeToRawConfig(
 	raw: unknown,
@@ -684,7 +698,7 @@ export function applyProbeToRawConfig(
 	patch: ProbePatch,
 ): { ok: boolean; error?: string; fields: string[] } {
 	if (!isPlainObject(raw)) return { ok: false, error: "config root is not an object", fields: [] };
-	if (RESERVED_IDS.has(providerId) || RESERVED_IDS.has(modelId)) {
+	if (RESERVED_IDS.has(providerId) || (patch.scope !== "defaults" && RESERVED_IDS.has(modelId))) {
 		return { ok: false, error: `"${RESERVED_IDS.has(providerId) ? providerId : modelId}" is not a valid id`, fields: [] };
 	}
 	const providers = raw.providers;
@@ -692,11 +706,33 @@ export function applyProbeToRawConfig(
 		return { ok: false, error: `provider "${providerId}" not found in config`, fields: [] };
 	}
 	const entry = providers[providerId] as Record<string, unknown>;
+	const fields: string[] = [];
+	if (patch.scope === "defaults") {
+		// Provider-level defaults hold thinkingLevelMap directly; compat lives on
+		// entry.compat, which buildModel already merges into every discovered model.
+		if (patch.thinkingLevelMap !== undefined || patch.reasoning === true) {
+			if (!isPlainObject(entry.defaults)) entry.defaults = {};
+			const defaults = entry.defaults as Record<string, unknown>;
+			if (patch.thinkingLevelMap !== undefined) {
+				defaults.thinkingLevelMap = patch.thinkingLevelMap;
+				fields.push("thinkingLevelMap");
+			}
+			if (patch.reasoning === true) {
+				defaults.reasoning = true;
+				fields.push("reasoning");
+			}
+		}
+		if (patch.compat !== undefined) {
+			const existing = isPlainObject(entry.compat) ? (entry.compat as Record<string, unknown>) : {};
+			entry.compat = { ...existing, ...patch.compat };
+			fields.push("compat");
+		}
+		return { ok: true, fields };
+	}
 	if (!isPlainObject(entry.overrides)) entry.overrides = {};
 	const overrides = entry.overrides as Record<string, unknown>;
 	if (!isPlainObject(overrides[modelId])) overrides[modelId] = {};
 	const model = overrides[modelId] as Record<string, unknown>;
-	const fields: string[] = [];
 	if (patch.thinkingLevelMap !== undefined) {
 		model.thinkingLevelMap = patch.thinkingLevelMap;
 		fields.push("thinkingLevelMap");

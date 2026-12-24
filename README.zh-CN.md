@@ -31,7 +31,7 @@
 - 🔍 **过滤可观测**——`/live-models` 显示 `raw -> kept` 统计；`/live-models-test <provider>` 干跑并**逐模型**标注保留/丢弃原因；`/live-models-refresh [ids...]` 绕过节流强制立即刷新。
 - 🔑 **凭据复用**——刷新复用你已有的密钥：`/login` 存储凭据 → 条目 `apiKey`（`$ENV` / `${ENV}` / `!命令` / 明文）→ `models.json` → `<PROVIDER>_API_KEY` 环境变量，四级链式解析。密钥永不落日志、永不落缓存。环境变量/命令规范在 `headers`、`baseUrl`、`modelsUrl` 里同样可用，按 pi 自身的语义解析；嵌入了凭据的 URL 在错误信息、状态输出与缓存里一律打码。
 - 🪜 **元数据合并阶梯**——`defaults` < 静态定义（`models.json` + `models-store.json`，按 id 匹配）< 端点提示（`context_length`、`max_completion_tokens`、OpenRouter `top_provider.*` 与 `pricing.*` 价格）< **公共目录**（LiteLLM 社区数据，仅精确匹配）< `overrides[id]`。新模型也有合理兜底值而非空白元数据。`mergeStatic: "union"` 还能把网关列表里缺失的静态模型补注册进来。
-- 🌐 **公共元数据目录**——中转站常常乱报元数据（所有模型都盖一个 `context_length: 128000`）。双社区目录（LiteLLM + Models.dev）交叉校验网关：精确同名匹配纠正 `contextWindow`/`maxTokens`，离谱的 live 值被合理性窗口拦截，可疑模式（与目录相差 ≥4×、多模型同一占位值）主动告警并给出 `/live-models-fix` 现成命令。缓存支撑、后台刷新、一个字段即可按 provider 关闭。
+- 🌐 **公共元数据目录**——中转站常常乱报元数据（所有模型都盖一个 `context_length: 128000`）。双社区目录（LiteLLM + Models.dev）交叉校验网关：精确同名匹配纠正 `contextWindow`/`maxTokens`、`input`（文本/图片多模态）与 `reasoning`，并按目录声明的 effort 档位提供 `thinkingLevelMap` 兜底（overrides 与行为探测仍优先）；离谱的 live 值被合理性窗口拦截，可疑模式（与目录相差 ≥4×、多模型同一占位值）主动告警并给出 `/live-models-fix` 现成命令。缓存支撑、后台刷新、一个字段即可按 provider 关闭。
 - 🧪 **行为探测**——没有任何目录记录网关“实际执行”哪些 effort 值、`thinking: disabled` 是真关还是被吞、effort 到底改不改变行为。`/live-models-probe <provider> <model>` 按档位（`off`、`minimal`…`max`）各发一条微型差分请求，把每个响应归约为 `{状态, 思考量, token 数}`，据此推导建议的 `thinkingLevelMap`（Anthropic 协议网关附带 `compat.forceAdaptiveThinking`）；`--apply` 直接写入 `overrides`。
 - 🛡️ **永不清空目录**——过滤后 0 模型即报错，pi 保留上一份列表；网络故障回落磁盘缓存（按**当前**规则完整重建），网关挂掉重启也不会空白 `/model`。
 - 📦 零运行时依赖 · TypeScript · 单元测试 · Windows + Ubuntu 双平台 CI。
@@ -235,7 +235,8 @@ provider 注册现在还会把条目的 `apiKey` / `headers` / `authHeader` 转�
 | `/live-models-catalog` | 查看公共目录状态：双源条目数与拉取时间、合并数、仲裁统计、缓存路径。 |
 | `/live-models-catalog-refresh` | 强制阻塞式重拉公共元数据目录。 |
 | `/live-models-fix <provider> <model> ctx=<n> [max=<n>]` | 把元数据修正写进 `live-models.json` 的 `overrides`（原子写入，保留文件其余部分），然后 `/live-models-reload` 生效。写入前校验合理性窗口与该 provider 的已知模型 id。 |
-| `/live-models-probe <provider> <model> [--apply]` | 实测网关真实执行行为：按 provider 的聊天 API（`anthropic-messages`、`openai-responses`、`openai-completions`）逐思考档位（`off`、`minimal`…`max`）各发一条微型请求；`off` 探针连发两次，两次都干净才认定可关（中继关思考行为会抖动）。接受的档位映射为自身，被拒的置 `null`；`disabled`/`none` 探针返回 200 但仍带思考则判 `off: null`（关不掉）；各档输出几乎一致时会提示"可能接受但忽略 effort"。`--apply` 把建议的 `thinkingLevelMap`/`compat`/`reasoning` 写入 `overrides`（随后 `/live-models-reload` 生效）。openai-completions 网关若会被 pi 按宿主自动识别为非 OpenAI 思考协议（deepseek/zai/together/ant-ling/openrouter 域名，或配置了 `compat.thinkingFormat`），探针只出证据报告、不写入——探针测的是裸 `reasoning_effort`，与 pi 在这类网关上发送的参数形状不同。 |
+| `/live-models-probe <provider> <model> [--apply]` | 实测网关真实执行行为：按 provider 的聊天 API（`anthropic-messages`、`openai-responses`、`openai-completions`）逐思考档位（`off`、`minimal`…`max`）各发一条微型请求；`off` 探针连发两次，两次都干净才认定可关（中继关思考行为会抖动）。接受的档位映射为自身，被拒的置 `null`；`disabled`/`none` 探针返回 200 但仍带思考则判 `off: null`（关不掉）；各档思考量/输出量无显著梯度时判为「可能接受但忽略 effort」，不写假的全支持 map。在 `openai-completions` 上建议结果会自动附带 `compat.supportsReasoningEffort: true`，保证 pi 真正发出 `reasoning_effort`。`--apply` 把建议的 `thinkingLevelMap`/`compat`/`reasoning` 写入 `overrides`（随后 `/live-models-reload` 生效）。openai-completions 网关若会被 pi 按宿主自动识别为非 OpenAI 思考协议（deepseek/zai/together/ant-ling/openrouter 域名，或配置了 `compat.thinkingFormat`），探针只出证据报告、不写入——探针测的是裸 `reasoning_effort`，与 pi 在这类网关上发送的参数形状不同。 |
+| `/live-models-probe-all <provider> [--apply] [--limit=N]` | 探测某 provider 下最多 N 个已知模型（默认 12）。只有当所有被测模型推导出完全相同的 `thinkingLevelMap` 时才建议/写入 provider 级 `defaults.thinkingLevelMap`，并把 `compat`（如 `supportsReasoningEffort: true`）按键合并到 provider 的 `compat`（`--apply`）。模型间结论不一致或模型不支持 effort 控制时只列出逐模型结果，不改配置，请改用单模型命令逐个写入 `overrides`。 |
 
 ## 离线缓存与故障行为
 

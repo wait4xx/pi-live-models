@@ -44,6 +44,16 @@ export const PROBE_MAX_TOKENS = 512;
 /** Accepted levels whose token spread stays within this are flagged as "flat". */
 const FLAT_TOKEN_SPREAD = 3;
 
+/** Minimum thinking-volume ratio between the lowest and highest accepted effort
+ *  levels before we treat effort as actually honored rather than silently ignored.
+ *  Relays that accept `reasoning_effort` but forward nothing upstream produce a
+ *  flat spread even when the model thinks on every request. */
+const MIN_EFFORT_DYNAMIC_RANGE = 2;
+
+/** Minimum absolute thinking volume on the top accepted level to trust a
+ *  dynamic-range check (a 0 vs 1 char difference is noise, not effort control). */
+const MIN_TOP_THINKING_VOLUME = 4;
+
 /** One planned request. */
 export interface ProbeShot {
 	/** Stable label: "off" or an effort level. */
@@ -75,7 +85,7 @@ export interface ProbeOutcome {
 export interface ProbeSuggestion {
 	/** Complete 7-level pi thinking map; absent when probing found nothing to map. */
 	thinkingLevelMap?: Record<string, string | null>;
-	/** Model-level compat keys (e.g. forceAdaptiveThinking). Merged on apply. */
+	/** Model-level compat keys (e.g. forceAdaptiveThinking, supportsReasoningEffort). Merged on apply. */
 	compat?: Record<string, unknown>;
 	/** Set to true (only ever true) when thinking was observed. */
 	reasoning?: boolean;
@@ -231,6 +241,30 @@ function summarizeFailures(outcomes: ProbeOutcome[]): string {
 }
 
 /**
+ * Detect whether accepted effort levels actually changed response volume.
+ *
+ * @param api - Probe protocol; determines whether reasoning volume is reported in
+ *   thinkingChars or output tokens.
+ * @param efforts - Accepted (HTTP 2xx) outcomes for the effort levels, in level order.
+ * @returns True when every accepted level produced essentially the same volume
+ *   (HTTP 200 with identical thinking/output — a relay accepting but ignoring effort).
+ *   False when a gradient exists or too few signals are available to tell.
+ */
+function isEffortFlat(api: ProbeApi, efforts: ProbeOutcome[]): boolean {
+	if (efforts.length < 2) return false;
+	const signal = (o: ProbeOutcome): number =>
+		api === "anthropic-messages" || o.thinkingChars > 0 ? o.thinkingChars : (o.outputTokens ?? 0);
+	const volumes = efforts.map(signal);
+	const top = Math.max(...volumes, 0);
+	// No measured volume at all: no evidence either way, keep the HTTP-level map.
+	if (top < MIN_TOP_THINKING_VOLUME) return false;
+	const positive = volumes.filter((v) => v > 0);
+	if (positive.length < 2) return false;
+	const bottom = Math.min(...positive, top);
+	return top / Math.max(bottom, 1) < MIN_EFFORT_DYNAMIC_RANGE;
+}
+
+/**
  * Interpret a full outcome set into a suggestion (or null when nothing
  * succeeded — a dead key or wrong model id, not an effort question).
  *
@@ -240,6 +274,8 @@ function summarizeFailures(outcomes: ProbeOutcome[]): string {
  *   - off             -> honored ("off"/"none"), swallowed or rejected (null)
  *   - anthropic + any adaptive success -> compat.forceAdaptiveThinking
  *     (without it pi never sends effort strings on anthropic-messages)
+ *   - openai-completions + any accepted effort -> compat.supportsReasoningEffort
+ *     (without it pi never sends reasoning_effort even with a thinkingLevelMap)
  */
 export function interpretProbes(api: ProbeApi, outcomes: ProbeOutcome[]): ProbeSuggestion | null {
 	const byLabel = new Map(outcomes.map((o) => [o.label, o]));
@@ -308,10 +344,23 @@ export function interpretProbes(api: ProbeApi, outcomes: ProbeOutcome[]): ProbeS
 
 	const anyThinking = outcomes.some((o) => o.hasThinking);
 	const acceptedTokens = efforts.filter((e) => e.ok && e.outputTokens !== null).map((e) => e.outputTokens as number);
+	const flat = isEffortFlat(api, efforts.filter((e) => e.ok));
 	if (!anyThinking && acceptedTokens.length >= 2) {
 		const spread = Math.max(...acceptedTokens) - Math.min(...acceptedTokens);
 		if (spread <= FLAT_TOKEN_SPREAD) {
 			notes.push(`all accepted efforts produced near-identical output (Δ${spread} tokens, no thinking) — the gateway may accept but ignore effort values`);
+		}
+	}
+	if (flat) {
+		// Only an all-accepted flat set is evidence of silent ignoring: a gateway
+		// that 4xx-rejects some effort values demonstrably parses the field, so a
+		// short prompt can flatten volumes without the effort being ignored.
+		if (efforts.some((e) => !e.ok)) {
+			notes.push("accepted efforts produced no meaningful thinking-volume difference on this short prompt — the gateway still parsed effort values (some were rejected); keeping the HTTP-level map");
+		} else {
+			notes.push("accepted efforts produced no meaningful thinking-volume difference — the gateway may accept but ignore effort values; no thinkingLevelMap written");
+			if (!anyThinking) notes.push("no thinking observed on the probe prompt — set reasoning:true manually if the model is known to reason");
+			return { notes };
 		}
 	}
 	if (!anyThinking) {
@@ -321,5 +370,9 @@ export function interpretProbes(api: ProbeApi, outcomes: ProbeOutcome[]): ProbeS
 	const suggestion: ProbeSuggestion = { thinkingLevelMap: map, notes };
 	if (anyThinking) suggestion.reasoning = true;
 	if (api === "anthropic-messages") suggestion.compat = { forceAdaptiveThinking: true };
+	// pi's openai-completions path gates every reasoning_effort field behind
+	// compat.supportsReasoningEffort; a provider-level false silently disables a
+	// correct thinkingLevelMap, so flip it back on when probes prove effort works.
+	if (api === "openai-completions") suggestion.compat = { ...suggestion.compat, supportsReasoningEffort: true };
 	return suggestion;
 }

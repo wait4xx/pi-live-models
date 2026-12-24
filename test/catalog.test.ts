@@ -18,6 +18,7 @@ import {
 	ensureCatalogSoft,
 	normalizeModelKey,
 	parseLiteLLMCatalog,
+	parseModelsDevCatalog,
 	readCatalogCache,
 	shouldAttemptRefresh,
 	saneWindow,
@@ -373,4 +374,60 @@ test("catalog disk cache round-trip in an isolated agent dir; malformed -> null"
 		else process.env.PI_CODING_AGENT_DIR = saved;
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("parseLiteLLMCatalog: extracts input modalities, reasoning and effort levels", () => {
+	const catalog = parseLiteLLMCatalog({
+		"zai/glm-5.4": {
+			mode: "chat",
+			litellm_provider: "zai",
+			max_input_tokens: 1000000,
+			max_output_tokens: 128000,
+			supports_vision: true,
+			supports_reasoning: true,
+			reasoning_effort_levels: ["low", "high", "max"],
+		},
+		"text-only": { mode: "chat", max_input_tokens: 128000, supports_vision: false },
+		"mods-only": { mode: "chat", supported_modalities: ["text", "image", "audio"] },
+		"unknown-shape": { mode: "chat", max_input_tokens: 128000, supports_reasoning: false },
+	});
+	assert.deepEqual(catalog["zai/glm-5.4"].input, ["text", "image"]);
+	assert.equal(catalog["zai/glm-5.4"].reasoning, true);
+	assert.deepEqual(catalog["zai/glm-5.4"].effortLevels, ["low", "high", "max"]);
+	assert.deepEqual(catalog["text-only"].input, ["text"]);
+	assert.deepEqual(catalog["mods-only"].input, ["text", "image"]);
+	assert.equal(catalog["unknown-shape"].input, undefined, "absent flags stay unknown");
+	assert.equal(catalog["unknown-shape"].reasoning, false);
+});
+
+test("parseModelsDevCatalog: extracts modalities, reasoning and effort values", () => {
+	const catalog = parseModelsDevCatalog({
+		zhipuai: {
+			models: {
+				"glm-5.4": {
+					reasoning: true,
+					reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["low", "high", "max"] }],
+					modalities: { input: ["text", "image", "video", "pdf"], output: ["text"] },
+					limit: { context: 1000000, output: 131072 },
+				},
+			},
+		},
+	});
+	const entry = catalog["zhipuai/glm-5.4"];
+	assert.deepEqual(entry.input, ["text", "image"]);
+	assert.equal(entry.reasoning, true);
+	assert.deepEqual(entry.effortLevels, ["low", "high", "max"]);
+	assert.equal(entry.contextWindow, 1000000);
+	assert.equal(entry.maxTokens, 131072);
+})
+
+test("buildCatalogIndex: categorical fields keep unanimous values, drop on disagreement", () => {
+	const index = buildCatalogIndex({
+		"vendor/m1": { contextWindow: 128000, maxTokens: 8192, input: ["text", "image"], reasoning: true },
+		"reseller/m1": { contextWindow: 128000, maxTokens: 8192, input: ["text"], reasoning: true },
+	});
+	const entry = catalogLookup(index, "m1");
+	assert.deepEqual(entry?.input, undefined, "conflicting modalities are dropped, not guessed");
+	assert.equal(entry?.reasoning, true);
+	assert.equal(entry?.contextWindow, 128000);
 });

@@ -61,6 +61,13 @@ export interface CatalogModelEntry {
 	contextWindow?: number;
 	/** Community value for the max output/completion tokens. */
 	maxTokens?: number;
+	/** Input modalities the model accepts, restricted to pi's set ("text" / "image"). */
+	input?: Array<"text" | "image">;
+	/** Whether the model has a reasoning/thinking mode (false = plain chat model). */
+	reasoning?: boolean;
+	/** Provider effort values advertised by the catalog (e.g. ["low", "high", "max"]).
+	 *  Used as a fallback thinkingLevelMap only when no explicit map is configured. */
+	effortLevels?: string[];
 	/** litellm_provider of this entry ("zai", "together_ai", …) — the
 	 *  catalog's own attribution of WHO serves this deployment. A two-segment
 	 *  key "P/model" whose provider === P is the vendor's own entry and wins
@@ -140,9 +147,35 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Reduce a modality list to pi's input set ("text" / "image"), dropping anything
+ *  pi cannot send. Returns undefined when the list has no recognized modality. */
+function normalizeInputModalities(values: unknown): Array<"text" | "image"> | undefined {
+	if (!Array.isArray(values)) return undefined;
+	const out: Array<"text" | "image"> = [];
+	for (const raw of values) {
+		if (typeof raw !== "string") continue;
+		const v = raw.toLowerCase();
+		if (v === "text" && !out.includes("text")) out.push("text");
+		if (v === "image" && !out.includes("image")) out.push("image");
+	}
+	return out.length ? out : undefined;
+}
+
+/** Normalize a catalog effort list: lower-cased non-empty strings, deduped. */
+function normalizeEffortLevels(values: unknown): string[] | undefined {
+	if (!Array.isArray(values)) return undefined;
+	const out: string[] = [];
+	for (const raw of values) {
+		if (typeof raw !== "string" || !raw.trim()) continue;
+		const v = raw.trim().toLowerCase();
+		if (!out.includes(v)) out.push(v);
+	}
+	return out.length ? out : undefined;
+}
+
 /**
  * Parse a LiteLLM catalog JSON into community entries. Only chat-mode entries
- * with at least one sane window value are kept (embeddings/rerankers and
+ * with at least one usable metadata value are kept (embeddings/rerankers and
  * garbage values are skipped).
  */
 export function parseLiteLLMCatalog(json: unknown): Record<string, CatalogModelEntry> {
@@ -162,7 +195,28 @@ export function parseLiteLLMCatalog(json: unknown): Record<string, CatalogModelE
 		if (saneWindow(maxOut, MAX_TOKENS_MIN, MAX_TOKENS_MAX)) {
 			entry.maxTokens = maxOut;
 		}
-		if (entry.contextWindow !== undefined || entry.maxTokens !== undefined) out[key] = entry;
+		// Input modalities: prefer the explicit modality list; fall back to the
+		// capability flags. Absent flags mean "unknown" — never claim text-only
+		// unless the catalog says so.
+		const modalities = normalizeInputModalities(value.supported_modalities);
+		if (modalities) entry.input = modalities;
+		else if (value.supports_vision === true || value.supports_image_input === true || value.supports_multimodal === true) {
+			entry.input = ["text", "image"];
+		} else if (value.supports_vision === false || value.supports_image_input === false) {
+			entry.input = ["text"];
+		}
+		if (typeof value.supports_reasoning === "boolean") entry.reasoning = value.supports_reasoning;
+		const efforts = normalizeEffortLevels(value.reasoning_effort_levels);
+		if (efforts) entry.effortLevels = efforts;
+		if (
+			entry.contextWindow !== undefined ||
+			entry.maxTokens !== undefined ||
+			entry.input !== undefined ||
+			entry.reasoning !== undefined ||
+			entry.effortLevels !== undefined
+		) {
+			out[key] = entry;
+		}
 	}
 	return out;
 }
@@ -183,15 +237,38 @@ export function parseModelsDevCatalog(json: unknown): Record<string, CatalogMode
 	for (const [slug, def] of Object.entries(json)) {
 		if (!slug || !isPlainObject(def) || !isPlainObject(def.models)) continue;
 		for (const [id, m] of Object.entries(def.models)) {
-			if (!id || !isPlainObject(m) || !isPlainObject(m.limit)) continue;
+			if (!id || !isPlainObject(m)) continue;
 			const entry: CatalogModelEntry = {};
-			if (saneWindow(m.limit.context, CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX)) {
-				entry.contextWindow = m.limit.context;
+			if (isPlainObject(m.limit)) {
+				if (saneWindow(m.limit.context, CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX)) {
+					entry.contextWindow = m.limit.context;
+				}
+				if (saneWindow(m.limit.output, MAX_TOKENS_MIN, MAX_TOKENS_MAX)) {
+					entry.maxTokens = m.limit.output;
+				}
 			}
-			if (saneWindow(m.limit.output, MAX_TOKENS_MIN, MAX_TOKENS_MAX)) {
-				entry.maxTokens = m.limit.output;
+			if (isPlainObject(m.modalities)) {
+				const input = normalizeInputModalities(m.modalities.input);
+				if (input) entry.input = input;
 			}
-			if (entry.contextWindow !== undefined || entry.maxTokens !== undefined) {
+			if (typeof m.reasoning === "boolean") entry.reasoning = m.reasoning;
+			if (Array.isArray(m.reasoning_options)) {
+				for (const opt of m.reasoning_options) {
+					if (!isPlainObject(opt) || opt.type !== "effort") continue;
+					const levels = normalizeEffortLevels(opt.values);
+					if (levels) {
+						entry.effortLevels = levels;
+						break;
+					}
+				}
+			}
+			if (
+				entry.contextWindow !== undefined ||
+				entry.maxTokens !== undefined ||
+				entry.input !== undefined ||
+				entry.reasoning !== undefined ||
+				entry.effortLevels !== undefined
+			) {
 				out[`${slug}/${id}`] = entry;
 			}
 		}
@@ -249,6 +326,20 @@ function mergeUnderTolerance(candidates: ReadonlyArray<[string, CatalogModelEntr
 	const merged: CatalogModelEntry = {};
 	if (ctxs.length) merged.contextWindow = Math.min(...ctxs);
 	if (maxs.length) merged.maxTokens = Math.min(...maxs);
+	// Categorical fields: keep only unanimous values. A divergence here never
+	// poisons the window merge — the field is simply dropped (unknown), so the
+	// lower ladder applies instead of a guessed modality/reasoning claim.
+	const unanimity = <T>(values: T[]): T | undefined =>
+		values.length > 0 && values.every((v) => JSON.stringify(v) === JSON.stringify(values[0])) ? values[0] : undefined;
+	const inputs = candidates.map(([, e]) => e.input).filter((v): v is Array<"text" | "image"> => v !== undefined);
+	const input = unanimity(inputs);
+	if (input) merged.input = input;
+	const reasonings = candidates.map(([, e]) => e.reasoning).filter((v): v is boolean => v !== undefined);
+	const reasoning = unanimity(reasonings);
+	if (reasoning !== undefined) merged.reasoning = reasoning;
+	const efforts = candidates.map(([, e]) => e.effortLevels).filter((v): v is string[] => v !== undefined);
+	const effortLevels = unanimity(efforts);
+	if (effortLevels) merged.effortLevels = effortLevels;
 	return merged;
 }
 

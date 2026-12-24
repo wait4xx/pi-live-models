@@ -2,7 +2,20 @@
 
 ## [Unreleased]
 
-Behavior probing: measure what the gateway actually executes. Credential specs everywhere + honest discovery auth.
+Behavior probing hardening: accurate thinking-effort maps that pi actually sends.
+
+### Fixed
+
+- **`openai-completions` probe suggestions now include `compat.supportsReasoningEffort: true`** — pi gates every `reasoning_effort` field behind `compat.supportsReasoningEffort`, so a provider-level `compat: { supportsReasoningEffort: false }` (common on unified gateways) made probe-derived `thinkingLevelMap` entries silently send nothing.
+- **Silently-ignored effort values no longer produce a fake "all levels supported" map** — when every effort value returns HTTP 200 with flat thinking/output volume (ratio < 2x, ≥4 units), the probe reports "may accept but ignore effort values" and writes no map instead of mapping every level to itself. When any effort is 4xx-rejected the gateway demonstrably parses the field, so a flat short-prompt spread only adds a note and the HTTP-level map is still written.
+- **Multimodal input, reasoning flag and fallback thinking levels come from the public catalog** — `CatalogModelEntry` now parses `input` (pi's `text`/`image` subset from LiteLLM `supported_modalities` / `supports_vision` and models.dev `modalities.input`), `reasoning` (LiteLLM `supports_reasoning`, models.dev `reasoning`) and `effortLevels` (LiteLLM `reasoning_effort_levels`, models.dev `reasoning_options`). Conflicting categorical values across sources are dropped instead of guessed; `buildModel` layers them as `override > catalog > live > static > defaults` and derives a complete `thinkingLevelMap` (unadvertised levels `null`, `off: "none"` only when advertised) when no explicit map is configured.
+- **`buildModel` now merges `compat` per key** (`entry.compat` < `base.compat` < `override.compat`, one level of nesting) matching pi's own `getCompat` semantics, instead of replacing the whole object — a model-level `compat` override no longer drops provider-level `maxTokensField`.
+
+### Added
+
+- **`/live-models-probe-all <provider> [--apply] [--limit=N]`** — probes up to N known models (default 12) of a provider and writes a provider-wide `defaults.thinkingLevelMap` (+ `compat` on the provider entry) only when every probed model returns the exact same `thinkingLevelMap`. Heterogeneous gateways are reported per model for individual `/live-models-probe` runs. `applyProbeToRawConfig` gained `patch.scope: "defaults"` for this.
+
+### Earlier unreleased work
 
 ### Added
 

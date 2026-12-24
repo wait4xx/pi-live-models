@@ -211,6 +211,55 @@ test("interpretProbes: flat accepted efforts are flagged as possibly ignored", (
 	assert.ok(suggestion?.notes.some((n) => n.includes("reasoning:true manually")));
 });
 
+test("interpretProbes: openai-completions writes supportsReasoningEffort:true", () => {
+	const suggestion = interpretProbes("openai-completions", fullSet({
+		off: { ok: false, status: 400, error: "none unsupported" },
+		low: { hasThinking: true, thinkingChars: 12, outputTokens: 5 },
+		medium: { hasThinking: true, thinkingChars: 40, outputTokens: 10 },
+		high: { hasThinking: true, thinkingChars: 90, outputTokens: 20 },
+	}));
+	assert.deepEqual(suggestion?.compat, { supportsReasoningEffort: true });
+	assert.equal(suggestion?.thinkingLevelMap?.off, null);
+	assert.equal(suggestion?.thinkingLevelMap?.high, "high");
+});
+
+test("interpretProbes: flat positive thinking volume refuses to write a map", () => {
+	const suggestion = interpretProbes("openai-completions", fullSet({
+		off: { ok: false, status: 400, error: "none unsupported" },
+		low: { hasThinking: true, thinkingChars: 60, outputTokens: 10 },
+		medium: { hasThinking: true, thinkingChars: 62, outputTokens: 10 },
+		high: { hasThinking: true, thinkingChars: 61, outputTokens: 11 },
+		xhigh: { hasThinking: true, thinkingChars: 63, outputTokens: 10 },
+		max: { hasThinking: true, thinkingChars: 62, outputTokens: 11 },
+	}));
+	assert.equal(suggestion?.thinkingLevelMap, undefined);
+	assert.equal(suggestion?.compat, undefined);
+	assert.ok(suggestion?.notes.some((n) => n.includes("may accept but ignore effort values")));
+});
+
+test("interpretProbes: flat no-thinking output refuses to write a map", () => {
+	const suggestion = interpretProbes("openai-completions", fullSet({
+		off: { ok: false, status: 400, error: "none unsupported" },
+		low: { outputTokens: 20 },
+		medium: { outputTokens: 20 },
+		high: { outputTokens: 21 },
+		xhigh: { outputTokens: 20 },
+		max: { outputTokens: 20 },
+	}));
+	assert.equal(suggestion?.thinkingLevelMap, undefined);
+	assert.ok(suggestion?.notes.some((n) => n.includes("may accept but ignore effort values")));
+});
+
+test("applyProbeToRawConfig: defaults scope writes thinkingLevelMap and merges provider compat", () => {
+	const raw = { providers: { CPA: { baseUrl: "http://127.0.0.1:18317/v1", compat: { supportsReasoningEffort: false, maxTokensField: "max_tokens" } } } } as Record<string, unknown>;
+	const result = applyProbeToRawConfig(raw, "CPA", "", { thinkingLevelMap: { off: "none", high: "high" }, compat: { supportsReasoningEffort: true }, scope: "defaults" });
+	assert.equal(result.ok, true);
+	assert.deepEqual(result.fields, ["thinkingLevelMap", "compat"]);
+	const entry = (raw.providers as Record<string, Record<string, unknown>>).CPA;
+	assert.deepEqual(entry.defaults, { thinkingLevelMap: { off: "none", high: "high" } });
+	assert.deepEqual(entry.compat, { supportsReasoningEffort: true, maxTokensField: "max_tokens" });
+});
+
 test("reduceResponse: anthropic redacted_thinking counts as thinking", () => {
 	const signal = reduceResponse("anthropic-messages", { content: [{ type: "redacted_thinking", data: "xx" }, { type: "text", text: "143" }], usage: { output_tokens: 4 } });
 	assert.equal(signal.hasThinking, true);
@@ -268,4 +317,26 @@ test("applyProbeToRawConfig: rejects reserved ids and missing providers", () => 
 	assert.equal(applyProbeToRawConfig(raw, "A", "constructor", {}).ok, false);
 	assert.equal(applyProbeToRawConfig({ providers: {} }, "A", "m", {}).ok, false);
 	assert.equal(applyProbeToRawConfig(null, "A", "m", {}).ok, false);
+});
+
+test("interpretProbes: flat volume with a 4xx-rejected effort still writes the HTTP map", () => {
+	const suggestion = interpretProbes("openai-completions", fullSet({
+		off: { hasThinking: true, thinkingChars: 180, outputTokens: 70 },
+		"off·2": { hasThinking: true, thinkingChars: 140, outputTokens: 44 },
+		minimal: { ok: false, status: 400, error: "level minimal not supported, valid levels: low, medium, high" },
+		low: { hasThinking: true, thinkingChars: 144, outputTokens: 52 },
+		medium: { hasThinking: true, thinkingChars: 139, outputTokens: 47 },
+		high: { hasThinking: true, thinkingChars: 199, outputTokens: 72 },
+		xhigh: { hasThinking: true, thinkingChars: 198, outputTokens: 58 },
+		max: { hasThinking: true, thinkingChars: 251, outputTokens: 89 },
+	}));
+	// A gateway that rejects one effort demonstrably parses the field: the flat
+	// spread on a short prompt is not evidence of silent ignoring.
+	assert.equal(suggestion?.thinkingLevelMap?.off, null);
+	assert.equal(suggestion?.thinkingLevelMap?.minimal, null);
+	assert.equal(suggestion?.thinkingLevelMap?.low, "low");
+	assert.equal(suggestion?.thinkingLevelMap?.high, "high");
+	assert.equal(suggestion?.thinkingLevelMap?.max, "max");
+	assert.deepEqual(suggestion?.compat, { supportsReasoningEffort: true });
+	assert.ok(suggestion?.notes.some((n) => n.includes("no meaningful thinking-volume difference")));
 });

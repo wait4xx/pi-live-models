@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildCatalog, buildFetchHeaders, buildModelsUrl, buildModel, collectStaticById, envKeyVarName, hoistProviderFields, liveCostFrom, liveNumber, redactUrl, resolveKeySpec } from "../extensions/discover.ts";
+import { buildCatalog, buildFetchHeaders, buildModelsUrl, buildModel, collectStaticById, envKeyVarName, hoistProviderFields, liveCostFrom, liveInputModalities, liveNumber, redactUrl, resolveKeySpec } from "../extensions/discover.ts";
 import { missingEnvNames, resolveConfigValue } from "../extensions/config.ts";
 import { compileFilters } from "../extensions/filters.ts";
 import type { ProviderEntry } from "../extensions/config.ts";
@@ -89,6 +89,10 @@ test("buildModel applies provider-level compat/api as fallback, override wins", 
 
 	const overridden = buildModel("m-1", undefined, entry, undefined);
 	assert.deepEqual(overridden.compat, { thinkingFormat: "custom" });
+
+	// per-key merge: a partial override must not drop provider-level compat keys
+	const partial = buildModel("m-2", undefined, { compat: { maxTokensField: "max_tokens", supportsReasoningEffort: false }, overrides: { "m-2": { compat: { supportsReasoningEffort: true } } } }, undefined);
+	assert.deepEqual(partial.compat, { maxTokensField: "max_tokens", supportsReasoningEffort: true });
 
 	const staticWins = buildModel("m-0", undefined, entry, { compat: { thinkingFormat: "static" } });
 	assert.deepEqual(staticWins.compat, { thinkingFormat: "static" });
@@ -435,4 +439,40 @@ test("buildFetchHeaders: empty-string literal header value is dropped like pi", 
 	const result = buildFetchHeaders({ headers: { "x-empty": "", "x-ok": "v" } }, undefined, undefined);
 	assert.deepEqual(result.headers, { "x-ok": "v" });
 	assert.equal(result.dropped.length, 1);
+});
+
+test("liveInputModalities: OpenRouter architecture and models.dev shapes map to pi modalities", () => {
+	assert.deepEqual(liveInputModalities({ architecture: { input_modalities: ["text", "image", "audio"] } }), ["text", "image"]);
+	assert.deepEqual(liveInputModalities({ architecture: { modality: "text+image->text" } }), ["text", "image"]);
+	assert.deepEqual(liveInputModalities({ modalities: { input: ["text", "image"] } }), ["text", "image"]);
+	assert.equal(liveInputModalities({ id: "plain" }), undefined);
+});
+
+test("buildModel: catalog supplies input, reasoning and fallback thinkingLevelMap; override wins", () => {
+	const catalogEntry = {
+		contextWindow: 1000000,
+		maxTokens: 131072,
+		input: ["text", "image"],
+		reasoning: true,
+		effortLevels: ["low", "high", "max"],
+	} as unknown as Parameters<typeof buildModel>[4];
+	const live = { id: "glm-5.4", context_length: 200000 };
+	const model = buildModel("glm-5.4", live, {}, undefined, catalogEntry);
+	assert.deepEqual(model.input, ["text", "image"]);
+	assert.equal(model.reasoning, true);
+	assert.deepEqual(model.thinkingLevelMap, {
+		off: null,
+		minimal: null,
+		low: "low",
+		medium: null,
+		high: "high",
+		xhigh: null,
+		max: "max",
+	});
+	// A catalog without effort values leaves thinkingLevelMap unset.
+	const plain = buildModel("m", undefined, {}, undefined, { contextWindow: 64000 } as unknown as Parameters<typeof buildModel>[4]);
+	assert.equal("thinkingLevelMap" in plain, false);
+	// Explicit override map beats the catalog fallback.
+	const overridden = buildModel("m", undefined, { overrides: { m: { thinkingLevelMap: { high: "high" } } } }, undefined, catalogEntry);
+	assert.deepEqual(overridden.thinkingLevelMap, { high: "high" });
 });

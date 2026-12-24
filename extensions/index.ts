@@ -37,6 +37,9 @@
  *                            differential thinking-effort probes against the
  *                            live endpoint -> suggested thinkingLevelMap/compat
  *                            (writes overrides with --apply)
+ *   /live-models-probe-all <id> [--apply] [--limit=N]
+ *                            batch probe and write provider-wide defaults
+ *                            when every probed model agrees
  */
 import fs from "node:fs";
 import {
@@ -689,6 +692,157 @@ export default function liveModelsExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+/** Per-model probe result: human-readable report + the patch that --apply would write. */
+interface ProbeRunResult {
+	modelId: string;
+	report: string;
+	patch: { thinkingLevelMap?: Record<string, string | null>; compat?: Record<string, unknown>; reasoning?: boolean };
+	suggestion: ReturnType<typeof interpretProbes>;
+}
+
+/**
+ * Execute the differential probe set for one model and build its suggestion.
+ *
+ * @param rt - Runtime provider entry with baseUrl/compat already resolved.
+ * @param providerId - Provider key (used for warnings only).
+ * @param modelId - Model id to probe.
+ * @param probeApi - Chat API family the probe speaks.
+ * @param key - Resolved credential for the provider.
+ * @returns Evidence table, suggested patch, and interpretation (null when every
+ *   request failed or the gateway's wire format makes the probe inapplicable).
+ */
+async function runProbeForModel(
+	entry: ProviderEntry,
+	providerId: string,
+	modelId: string,
+	probeApi: ProbeApi,
+	key: string,
+): Promise<ProbeRunResult> {
+	const url = chatEndpointUrl(entry.baseUrl, probeApi);
+	const shots = planProbeShots(probeApi);
+	const { headers, dropped } = buildFetchHeaders(entry, key, probeApi);
+	for (const note of dropped) console.warn(`${LOG} ${providerId}: ${note}`);
+	if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
+	const timeoutMs = Math.max(entry.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000);
+	const outcomes: ProbeOutcome[] = [];
+	for (const shot of shots) {
+		// `confirm` shots run twice ("off" + "off·2") — disabling behavior
+		// is known to flip-flop on some relays, so only a clean pair counts.
+		const reps = shot.confirm ? 2 : 1;
+		for (let rep = 1; rep <= reps; rep++) {
+			const outcome: ProbeOutcome = { label: reps > 1 && rep > 1 ? `${shot.label}·${rep}` : shot.label, ok: false, status: null, hasThinking: false, thinkingChars: 0, outputTokens: null, error: undefined };
+			try {
+				const response = await fetch(url, {
+					method: "POST",
+					headers,
+					body: JSON.stringify(buildProbeBody(probeApi, modelId, shot)),
+					signal: signalWithTimeout(timeoutMs),
+				});
+				outcome.status = response.status;
+				if (!response.ok) {
+					const text = await response.text().catch(() => "");
+					outcome.error = truncate(text || `HTTP ${response.status}`, 140);
+					outcomes.push(outcome);
+					continue;
+				}
+				const parsed: unknown = await response.json().catch(() => undefined);
+				if (parsed === undefined) {
+					outcome.error = "200 but body is not JSON";
+					outcomes.push(outcome);
+					continue;
+				}
+				outcome.ok = true;
+				const signal = reduceResponse(probeApi, parsed);
+				outcome.hasThinking = signal.hasThinking;
+				outcome.thinkingChars = signal.thinkingChars;
+				outcome.outputTokens = signal.outputTokens;
+			} catch (err) {
+				outcome.error = truncate(err instanceof Error ? err.message : String(err), 140);
+			}
+			outcomes.push(outcome);
+		}
+	}
+	const suggestion = interpretProbes(probeApi, outcomes);
+	// openai-completions: pi auto-detects a different thinking wire format
+	// for known gateway hosts (deepseek/zai/together/ant-ling/openrouter)
+	// and an explicit compat.thinkingFormat overrides everything. The
+	// probe measures bare reasoning_effort, so on such gateways its
+	// verdicts describe requests pi does not make — show the evidence but
+	// never write the map.
+	if (probeApi === "openai-completions" && suggestion?.thinkingLevelMap !== undefined) {
+		const configured = typeof entry.compat?.thinkingFormat === "string" ? (entry.compat.thinkingFormat as string) : undefined;
+		const format = configured ?? sniffedThinkingFormat(entry.baseUrl);
+		if (format !== "openai") {
+			suggestion.thinkingLevelMap = undefined;
+			suggestion.compat = undefined;
+			suggestion.reasoning = undefined;
+			suggestion.notes.unshift(`pi sends this gateway a "${format}" thinking wire format (${configured ? "compat.thinkingFormat" : "baseUrl-sniffed"}), not the bare reasoning_effort the probe measures — evidence shown for reference only, nothing written; configure thinkingLevelMap manually`);
+		}
+	}
+	const evidence = outcomes.map((o) => {
+		const mark = o.ok ? "ok  " : "FAIL";
+		const bits: string[] = [`HTTP ${o.status ?? "-"}`];
+		if (o.ok) {
+			bits.push(o.hasThinking ? `thinking≈${o.thinkingChars}` : "thinking=none");
+			if (o.outputTokens !== null) bits.push(`out=${o.outputTokens} tok`);
+		} else if (o.error) {
+			bits.push(o.error);
+		}
+		return `  ${mark}  ${o.label.padEnd(7)} ${bits.join("  ")}`;
+	});
+	const patch: ProbeRunResult["patch"] = {};
+	if (suggestion?.thinkingLevelMap !== undefined) patch.thinkingLevelMap = suggestion.thinkingLevelMap;
+	if (suggestion?.compat !== undefined) patch.compat = suggestion.compat;
+	if (suggestion?.reasoning !== undefined) patch.reasoning = suggestion.reasoning;
+	const report = [
+		`${LOG} probe of ${providerId}/${modelId}:`,
+		...evidence,
+		"",
+		...(suggestion?.notes ?? []).map((n) => `  · ${n}`),
+	].join("\n");
+	return { modelId, report, patch, suggestion };
+}
+
+/** Persist a raw config atomically via a temp file in the same directory. */
+function writeRawConfig(raw: unknown): { ok: boolean; error?: string } {
+	try {
+		const tmp = `${configPath()}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify(raw, null, 2), "utf8");
+		fs.renameSync(tmp, configPath());
+		return { ok: true };
+	} catch (err) {
+		try {
+			fs.rmSync(`${configPath()}.tmp`, { force: true });
+		} catch {
+			/* best effort */
+		}
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+/** Resolve the known model list for a provider (last live list ∪ cache). */
+function knownModelsFor(providerId: string, rt: { lastModels?: ModelDef[] | null }): string[] {
+	const known = new Set((rt.lastModels ?? []).map((m) => m.id));
+	for (const item of state.cache.providers[providerId]?.raw ?? []) {
+		const id = item && typeof item === "object" ? (item as { id?: unknown }).id : undefined;
+		if (typeof id === "string") known.add(id);
+	}
+	return [...known];
+}
+
+/** Shared preflight for the probe commands. */
+function probePreflight(providerId: string): { rt: ProviderRuntime; probeApi: ProbeApi; key: string } | { error: string } {
+	const rt = state.runtimes.get(providerId);
+	if (!rt) return { error: `${LOG} provider "${providerId}" is not configured.\nConfigured: ${[...state.runtimes.keys()].join(", ") || "(none)"}` };
+	const api = resolveProviderApi(providerId, rt.entry);
+	if (!api || !(PROBE_APIS as readonly string[]).includes(api)) {
+		return { error: `${LOG} cannot probe ${providerId}: api is ${api ? `"${api}" (unsupported)` : "not set"}.\nProbe supports: ${PROBE_APIS.join(", ")}. Set api on the live-models entry or the models.json provider.` };
+	}
+	const key = resolveApiKey(providerId, rt.entry);
+	if (!key) return { error: `${LOG} no credential resolved for ${providerId} (entry apiKey / models.json apiKey / ${envKeyVarName(providerId)} env) — cannot probe.` };
+	return { rt, probeApi: api as ProbeApi, key };
+}
+
 	pi.registerCommand("live-models-probe", {
 		description: "Probe thinking-effort behavior of one model; --apply writes the suggested overrides: /live-models-probe <provider> <model> [--apply]",
 		handler: async (args, ctx) => {
@@ -699,136 +853,35 @@ export default function liveModelsExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`Usage: /live-models-probe <provider> <model> [--apply]\nExample: /live-models-probe GLM glm-5.3 --apply\nConfigured: ${[...state.runtimes.keys()].join(", ") || "(none)"}`);
 				return;
 			}
-			const rt = state.runtimes.get(providerId);
-			if (!rt) {
-				ctx.ui.notify(`${LOG} provider "${providerId}" is not configured.\nConfigured: ${[...state.runtimes.keys()].join(", ") || "(none)"}`);
-				return;
-			}
-			// Known-model check (same evidence base as /live-models-fix: last
-			// live list ∪ persisted cache; trust the user when nothing was
-			// discovered yet).
-			const known = new Set((rt.lastModels ?? []).map((m) => m.id));
-			for (const item of state.cache.providers[providerId]?.raw ?? []) {
-				const id = item && typeof item === "object" ? (item as { id?: unknown }).id : undefined;
-				if (typeof id === "string") known.add(id);
-			}
-			if (known.size > 0 && !known.has(modelId)) {
+			const pre = probePreflight(providerId);
+			if ("error" in pre) { ctx.ui.notify(pre.error); return; }
+			const known = knownModelsFor(providerId, pre.rt);
+			if (known.length > 0 && !known.includes(modelId)) {
 				ctx.ui.notify(`${LOG} model "${modelId}" is not in ${providerId}'s list — run /live-models-test ${providerId} to see the ids.`);
 				return;
 			}
-			const api = resolveProviderApi(providerId, rt.entry);
-			if (!api || !(PROBE_APIS as readonly string[]).includes(api)) {
-				ctx.ui.notify(`${LOG} cannot probe ${providerId}: api is ${api ? `"${api}" (unsupported)` : "not set"}.\nProbe supports: ${PROBE_APIS.join(", ")}. Set api on the live-models entry or the models.json provider.`);
-				return;
-			}
-			const probeApi = api as ProbeApi;
-			const key = resolveApiKey(providerId, rt.entry);
-			if (!key) {
-				ctx.ui.notify(`${LOG} no credential resolved for ${providerId} (entry apiKey / models.json apiKey / ${envKeyVarName(providerId)} env) — cannot probe.`);
-				return;
-			}
-			const url = chatEndpointUrl(rt.entry.baseUrl, probeApi);
-			const shots = planProbeShots(probeApi);
+			const shots = planProbeShots(pre.probeApi);
 			const requestCount = shots.reduce((n, s) => n + (s.confirm ? 2 : 1), 0);
-			ctx.ui.notify(`${LOG} probing ${providerId}/${modelId} via ${probeApi} — ${requestCount} tiny requests to ${redactUrl(url)}${apply ? " (--apply)" : ""} ...`);
-			// Header specs resolve per request; auth mirrors the provider's chat
-			// api family (x-api-key for anthropic, Bearer otherwise).
-			const { headers, dropped } = buildFetchHeaders(rt.entry, key, probeApi);
-			for (const note of dropped) console.warn(`${LOG} ${providerId}: ${note}`);
-			// guard against a case-variant entry header (fetch would send both)
-			if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) headers["content-type"] = "application/json";
-			const timeoutMs = Math.max(rt.entry.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000);
-			const outcomes: ProbeOutcome[] = [];
-			for (const shot of shots) {
-				// `confirm` shots run twice ("off" + "off·2") — disabling behavior
-				// is known to flip-flop on some relays, so only a clean pair counts.
-				const reps = shot.confirm ? 2 : 1;
-				for (let rep = 1; rep <= reps; rep++) {
-					const outcome: ProbeOutcome = { label: reps > 1 && rep > 1 ? `${shot.label}·${rep}` : shot.label, ok: false, status: null, hasThinking: false, thinkingChars: 0, outputTokens: null, error: undefined };
-					try {
-						const response = await fetch(url, {
-							method: "POST",
-							headers,
-							body: JSON.stringify(buildProbeBody(probeApi, modelId, shot)),
-							signal: signalWithTimeout(timeoutMs),
-						});
-						outcome.status = response.status;
-						if (!response.ok) {
-							const text = await response.text().catch(() => "");
-							outcome.error = truncate(text || `HTTP ${response.status}`, 140);
-							outcomes.push(outcome);
-							continue;
-						}
-						const parsed: unknown = await response.json().catch(() => undefined);
-						if (parsed === undefined) {
-							outcome.error = "200 but body is not JSON";
-							outcomes.push(outcome);
-							continue;
-						}
-						outcome.ok = true;
-						const signal = reduceResponse(probeApi, parsed);
-						outcome.hasThinking = signal.hasThinking;
-						outcome.thinkingChars = signal.thinkingChars;
-						outcome.outputTokens = signal.outputTokens;
-					} catch (err) {
-						outcome.error = truncate(err instanceof Error ? err.message : String(err), 140);
-					}
-					outcomes.push(outcome);
-				}
-			}
-			const suggestion = interpretProbes(probeApi, outcomes);
-			// openai-completions: pi auto-detects a different thinking wire format
-			// for known gateway hosts (deepseek/zai/together/ant-ling/openrouter)
-			// and an explicit compat.thinkingFormat overrides everything. The
-			// probe measures bare reasoning_effort, so on such gateways its
-			// verdicts describe requests pi does not make — show the evidence but
-			// never write the map.
-			if (probeApi === "openai-completions" && suggestion?.thinkingLevelMap !== undefined) {
-				const configured = typeof rt.entry.compat?.thinkingFormat === "string" ? (rt.entry.compat.thinkingFormat as string) : undefined;
-				const format = configured ?? sniffedThinkingFormat(rt.entry.baseUrl);
-				if (format !== "openai") {
-					suggestion.thinkingLevelMap = undefined;
-					suggestion.compat = undefined;
-					suggestion.reasoning = undefined;
-					suggestion.notes.unshift(`pi sends this gateway a "${format}" thinking wire format (${configured ? "compat.thinkingFormat" : "baseUrl-sniffed"}), not the bare reasoning_effort the probe measures — evidence shown for reference only, nothing written; configure thinkingLevelMap manually`);
-				}
-			}
-			const evidence = outcomes.map((o) => {
-				const mark = o.ok ? "ok  " : "FAIL";
-				const bits: string[] = [`HTTP ${o.status ?? "-"}`];
-				if (o.ok) {
-					bits.push(o.hasThinking ? `thinking≈${o.thinkingChars}` : "thinking=none");
-					if (o.outputTokens !== null) bits.push(`out=${o.outputTokens} tok`);
-				} else if (o.error) {
-					bits.push(o.error);
-				}
-				return `  ${mark}  ${o.label.padEnd(7)} ${bits.join("  ")}`;
-			});
-			if (!suggestion) {
-				ctx.ui.notify([`${LOG} probe: no usable signal — every request failed. Evidence:`, ...evidence].join("\n"));
+			ctx.ui.notify(`${LOG} probing ${providerId}/${modelId} via ${pre.probeApi} — ${requestCount} tiny requests to ${redactUrl(chatEndpointUrl(pre.rt.entry.baseUrl, pre.probeApi))}${apply ? " (--apply)" : " ..."}`);
+			const result = await runProbeForModel(pre.rt.entry, providerId, modelId, pre.probeApi, pre.key);
+			if (!result.suggestion) {
+				ctx.ui.notify([`${LOG} probe: no usable signal — every request failed.`, ...result.report.split("\n").slice(1)].join("\n"));
 				return;
 			}
-			const patch: { thinkingLevelMap?: Record<string, string | null>; compat?: Record<string, unknown>; reasoning?: boolean } = {};
-			if (suggestion.thinkingLevelMap !== undefined) patch.thinkingLevelMap = suggestion.thinkingLevelMap;
-			if (suggestion.compat !== undefined) patch.compat = suggestion.compat;
-			if (suggestion.reasoning !== undefined) patch.reasoning = suggestion.reasoning;
 			if (!apply) {
 				ctx.ui.notify(
 					[
-						`${LOG} probe of ${providerId}/${modelId}:`,
-						...evidence,
+						result.report,
 						"",
-						...suggestion.notes.map((n) => `  · ${n}`),
-						"",
-						...(suggestion.thinkingLevelMap !== undefined
-							? ["suggested overrides entry:", ...JSON.stringify(patch, null, 2).split("\n").map((l) => `  ${l}`), "", `Review, then run: /live-models-probe ${providerId} ${modelId} --apply`]
+						...(result.suggestion.thinkingLevelMap !== undefined
+							? ["suggested overrides entry:", ...JSON.stringify(result.patch, null, 2).split("\n").map((l) => `  ${l}`), "", `Review, then run: /live-models-probe ${providerId} ${modelId} --apply`]
 							: ["Nothing to write (no usable thinkingLevelMap)."]),
 					].join("\n"),
 				);
 				return;
 			}
-			if (suggestion.thinkingLevelMap === undefined) {
-				ctx.ui.notify([`${LOG} probe of ${providerId}/${modelId}:`, ...evidence, "", ...suggestion.notes.map((n) => `  · ${n}`), "", "Nothing to write (no usable thinkingLevelMap)."].join("\n"));
+			if (result.suggestion.thinkingLevelMap === undefined) {
+				ctx.ui.notify(`${result.report}\n\nNothing to write (no usable thinkingLevelMap).`);
 				return;
 			}
 			let raw: unknown;
@@ -838,35 +891,65 @@ export default function liveModelsExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(`${LOG} cannot read ${configPath()}: ${err instanceof Error ? err.message : err}`);
 				return;
 			}
-			const result = applyProbeToRawConfig(raw, providerId, modelId, patch);
-			if (!result.ok) {
-				ctx.ui.notify(`${LOG} ${result.error}`);
+			const write = applyProbeToRawConfig(raw, providerId, modelId, result.patch);
+			if (!write.ok) { ctx.ui.notify(`${LOG} ${write.error}`); return; }
+			const saved = writeRawConfig(raw);
+			if (!saved.ok) { ctx.ui.notify(`${LOG} failed to write ${configPath()}: ${saved.error}`); return; }
+			ctx.ui.notify(`${result.report}\n\nwrote ${providerId}.overrides.${modelId} (${write.fields.join(", ")})\nRun /live-models-reload to apply.`);
+		},
+	});
+
+	pi.registerCommand("live-models-probe-all", {
+		description: "Probe all known models of a provider and derive a provider-wide thinkingLevelMap: /live-models-probe-all <provider> [--apply] [--limit=N]",
+		handler: async (args, ctx) => {
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const apply = tokens.includes("--apply");
+			const limitToken = tokens.find((t) => /^--limit=\d+$/.test(t));
+			const limit = limitToken ? Number.parseInt(limitToken.slice("--limit=".length), 10) : 12;
+			const providerId = tokens.find((t) => !t.startsWith("--"));
+			if (!providerId) {
+				ctx.ui.notify(`Usage: /live-models-probe-all <provider> [--apply] [--limit=N]\nConfigured: ${[...state.runtimes.keys()].join(", ") || "(none)"}`);
 				return;
 			}
+			const pre = probePreflight(providerId);
+			if ("error" in pre) { ctx.ui.notify(pre.error); return; }
+			const models = knownModelsFor(providerId, pre.rt).slice(0, limit);
+			if (models.length === 0) {
+				ctx.ui.notify(`${LOG} no known models for ${providerId} — run /live-models-refresh ${providerId} first.`);
+				return;
+			}
+			ctx.ui.notify(`${LOG} probing ${models.length} models of ${providerId} via ${pre.probeApi}${apply ? " (--apply)" : ""} ...`);
+			const results: ProbeRunResult[] = [];
+			for (const modelId of models) {
+				results.push(await runProbeForModel(pre.rt.entry, providerId, modelId, pre.probeApi, pre.key));
+			}
+			// A provider-wide map is only trustworthy when every probed model agrees:
+			// heterogeneous gateways must be configured per model instead.
+			const maps = results.map((r) => (r.suggestion?.thinkingLevelMap ? JSON.stringify(r.suggestion.thinkingLevelMap) : null)).filter((m): m is string => m !== null);
+			const unanimous = maps.length === results.length && new Set(maps).size === 1 && maps.length > 0;
+			const summary = results.map((r) => `  ${r.modelId}: ${r.suggestion?.thinkingLevelMap ? "map=" + JSON.stringify(r.suggestion.thinkingLevelMap) : "no map"}${r.suggestion?.compat ? " compat=" + JSON.stringify(r.suggestion.compat) : ""}`).join("\n");
+			const notes = [...new Set(results.flatMap((r) => r.suggestion?.notes ?? []))].map((n) => `  · ${n}`);
+			if (!unanimous) {
+				ctx.ui.notify([`${LOG} probe-all ${providerId} (${results.length} models):`, summary, "", ...notes, "", "Models disagree or lack effort control — write per-model overrides with /live-models-probe <provider> <model> --apply instead."].join("\n"));
+				return;
+			}
+			const patch = results[0].patch;
+			if (!apply) {
+				ctx.ui.notify([`${LOG} probe-all ${providerId} (${results.length} models, unanimous):`, summary, "", ...notes, "", "suggested provider defaults:", ...JSON.stringify(patch, null, 2).split("\n").map((l) => `  ${l}`), "", `Review, then run: /live-models-probe-all ${providerId} --apply`].join("\n"));
+				return;
+			}
+			let raw: unknown;
 			try {
-				const tmp = `${configPath()}.tmp`;
-				fs.writeFileSync(tmp, JSON.stringify(raw, null, 2), "utf8");
-				fs.renameSync(tmp, configPath());
+				raw = JSON.parse(fs.readFileSync(configPath(), "utf8"));
 			} catch (err) {
-				try {
-					fs.rmSync(`${configPath()}.tmp`, { force: true });
-				} catch {
-					/* best effort */
-				}
-				ctx.ui.notify(`${LOG} failed to write ${configPath()}: ${err instanceof Error ? err.message : err}`);
+				ctx.ui.notify(`${LOG} cannot read ${configPath()}: ${err instanceof Error ? err.message : err}`);
 				return;
 			}
-			ctx.ui.notify(
-					[
-						`${LOG} probe of ${providerId}/${modelId}:`,
-						...evidence,
-						"",
-						...suggestion.notes.map((n) => `  · ${n}`),
-						"",
-						`wrote ${providerId}.overrides.${modelId} (${result.fields.join(", ")})`,
-						"Run /live-models-reload to apply.",
-					].join("\n"),
-			);
+			const write = applyProbeToRawConfig(raw, providerId, "", { ...patch, scope: "defaults" });
+			if (!write.ok) { ctx.ui.notify(`${LOG} ${write.error}`); return; }
+			const saved = writeRawConfig(raw);
+			if (!saved.ok) { ctx.ui.notify(`${LOG} failed to write ${configPath()}: ${saved.error}`); return; }
+			ctx.ui.notify(`${LOG} probe-all ${providerId}: wrote provider defaults (${write.fields.join(", ")}) for ${results.length} models\nRun /live-models-reload to apply.`);
 		},
 	});
 }
